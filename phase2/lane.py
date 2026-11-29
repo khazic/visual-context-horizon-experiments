@@ -49,10 +49,15 @@ def job_env(job: dict) -> dict:
         env[name] = threads
     env["VCH2_SPEC_K"] = str(job.get("spec_k", settings.PROTOCOL["spec_tokens"]))
     scratch = settings.scratch_root()
+    # Compile caches per lane AND per engine family: vLLM's compile-cache key does not
+    # see the adapter's patched forward, so a DFlash2 draft graph would otherwise be
+    # replayed for a DSpark/DFlash draft (stage 0 failure "Expected tensors only").
     lane = job["gpus"].replace(",", "_")
-    env["TORCHINDUCTOR_CACHE_DIR"] = str(scratch / "inductor" / ("lane" + lane))
+    family = "%s_%s_k%s%s" % (job["target"], job["method"], env["VCH2_SPEC_K"],
+                              "_orig" if job.get("native_root") else "")
+    env["TORCHINDUCTOR_CACHE_DIR"] = str(scratch / "inductor" / ("lane" + lane) / family)
     env["TRITON_CACHE_DIR"] = str(scratch / "triton" / ("lane" + lane))
-    env["VLLM_CACHE_ROOT"] = str(scratch / "vllm" / ("lane" + lane))
+    env["VLLM_CACHE_ROOT"] = str(scratch / "vllm" / ("lane" + lane) / family)
     env.pop("VCH2_ADAPTER_BOOTSTRAP", None)
     if job["method"] != "ar":
         # native_root: run an unmodified upstream adapter family (BS=1 parity check).
