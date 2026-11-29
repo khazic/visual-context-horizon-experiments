@@ -20,6 +20,7 @@ say() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 finish() {
   say "chain exit: removing no_floor entries and parking GPUs"
   rm -f "$NOFLOOR"
+  sleep 5
   bash "$PARK" "0 1 2 3 4 5 6 7" >/dev/null 2>&1
 }
 trap finish EXIT

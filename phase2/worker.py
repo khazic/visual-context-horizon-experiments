@@ -241,11 +241,57 @@ def image_token_id(processor, target: str):
 
 # --------------------------------------------------------------------------- run
 
-def run_batch(llm, params, requests, capture):
+def _tag_hashes(obj, tag: str):
+    if isinstance(obj, str):
+        return obj + tag
+    if isinstance(obj, list):
+        return [_tag_hashes(x, tag) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(_tag_hashes(x, tag) for x in obj)
+    if isinstance(obj, dict):
+        return {k: _tag_hashes(v, tag) for k, v in obj.items()}
+    return obj
+
+
+def prerender_requests(llm, pool, requests):
+    """Pre-render unique samples once outside the timed window (renderer fix).
+
+    vLLM's Qwen2VL/Qwen3VL image processor runs on CPU inside render_cmpl; moving
+    it outside the timed loop eliminates host-CPU jitter between AR and SD.  Each
+    physical request still gets a fresh mm_hashes tag so encoder_cache never
+    reuses vision embeddings across repeats or batched copies.
+    """
+    cache = {}
+    out = []
+    for sample, req in zip(pool, requests):
+        base_id = str(sample["id"]).split("#")[0]
+        if base_id not in cache:
+            cache[base_id] = llm._preprocess_cmpl([req])[0]
+        out.append(cache[base_id])
+    return out
+
+
+def fresh_inputs(rendered, counter):
+    out = []
+    for item in rendered:
+        copy = dict(item)
+        if copy.get("mm_hashes"):
+            counter[0] += 1
+            copy["mm_hashes"] = _tag_hashes(copy["mm_hashes"], ":%d" % counter[0])
+        out.append(copy)
+    return out
+
+
+def run_batch(llm, params, rendered_batch, capture, counter):
+    from vllm.outputs import RequestOutput
+    inputs = fresh_inputs(rendered_batch, counter)
     capture.reset()
     started = time.perf_counter_ns()
     with capture:
-        outputs = llm.generate(requests, params, use_tqdm=False)
+        t_add = time.perf_counter_ns()
+        llm._render_and_add_requests(inputs, [params] * len(inputs))
+        capture.render_ns += time.perf_counter_ns() - t_add
+        outputs = llm._run_engine(RequestOutput, use_tqdm=False)
     ended = time.perf_counter_ns()
     return outputs, started, ended
 
@@ -393,6 +439,7 @@ def main(argv=None) -> int:
     meta["status"] = "running"
     meta_path.write_text(json.dumps(meta, indent=1, default=str))
     capture = Capture(llm)
+    mm_counter = [0]
     diagnostic = bool(job.get("diagnostic"))
     if diagnostic:
         llm.collective_rpc("vch2_timers", args=("attach",))
@@ -406,7 +453,15 @@ def main(argv=None) -> int:
             continue
         batch = int(cell.get("batch_size", 1))
         try:
-            requests = [build_request(sample, cell, processor, unit) for sample in pool]
+            unique_req = {}
+            requests = []
+            for sample in pool:
+                base_id = str(sample["id"]).split("#")[0]
+                if base_id not in unique_req:
+                    unique_req[base_id] = build_request(sample, cell, processor, unit)
+                requests.append(unique_req[base_id])
+            rendered = prerender_requests(llm, pool, requests)
+            del requests, unique_req
         except Exception as error:
             with open(rows_path, "a") as handle:
                 for row in error_rows(job, cell, pool, -1, error, False):
@@ -415,31 +470,30 @@ def main(argv=None) -> int:
         try:
             llm.collective_rpc("vch2_reset_peak")
             # Untimed warmup: one pass over the cell (BS=1) or one full batch (BS>1).
-            warm = pool if batch == 1 else pool[:batch]
-            warm_req = requests if batch == 1 else requests[:batch]
+            warm_req = rendered if batch == 1 else rendered[:batch]
             if batch == 1 and cell.get("warmup", "full") == "full":
-                for request in warm_req:
-                    llm.generate([request], params, use_tqdm=False)
+                for item in warm_req:
+                    run_batch(llm, params, [item], capture, mm_counter)
             elif cell.get("warmup", "full") != "none":
-                llm.generate(warm_req, params, use_tqdm=False)
+                run_batch(llm, params, warm_req, capture, mm_counter)
             if diagnostic:
                 llm.collective_rpc("vch2_timers", args=("read",))
             if job.get("profile_dir"):
-                run_profile(llm, params, requests, cell)
+                run_profile(llm, params, rendered, cell, capture, mm_counter)
             for repeat in range(repeats):
                 if (cell["cell_id"], repeat) in done:
                     continue
                 cell_rows = []
                 if batch == 1:
-                    for sample, request in zip(pool, requests):
-                        outputs, started, ended = run_batch(llm, params, [request], capture)
+                    for sample, item in zip(pool, rendered):
+                        outputs, started, ended = run_batch(llm, params, [item], capture, mm_counter)
                         timers = None
                         if diagnostic:
                             timers = llm.collective_rpc("vch2_timers", args=("read",))[0]
                         cell_rows += rows_for(job, cell, [sample], outputs, started, ended, capture,
                                               repeat, image_token, timers)
                 else:
-                    outputs, started, ended = run_batch(llm, params, requests, capture)
+                    outputs, started, ended = run_batch(llm, params, rendered, capture, mm_counter)
                     cell_rows += rows_for(job, cell, pool, outputs, started, ended, capture, repeat,
                                           image_token)
                 info = llm.collective_rpc("vch2_info")
@@ -466,6 +520,9 @@ def main(argv=None) -> int:
             text = str(error)
             if "EngineDead" in type(error).__name__ or "EngineCore" in text or "died" in text:
                 engine_dead = True
+        finally:
+            del rendered
+            gc.collect()
     meta["status"] = "engine_dead" if engine_dead else "done"
     meta["finished"] = stamp()
     meta_path.write_text(json.dumps(meta, indent=1, default=str))
@@ -489,11 +546,11 @@ def cell_samples(manifest: dict, cell: dict) -> list:
     return out
 
 
-def run_profile(llm, params, requests, cell):
+def run_profile(llm, params, rendered, cell, capture, counter):
     """Torch profiler over a few steady decode steps of one request (Stage 3)."""
     llm.start_profile()
     try:
-        llm.generate(requests[:max(1, int(cell.get("batch_size", 1)))], params, use_tqdm=False)
+        run_batch(llm, params, rendered[:max(1, int(cell.get("batch_size", 1)))], capture, counter)
     finally:
         llm.stop_profile()
 
