@@ -44,9 +44,10 @@ TARGETS = {
         "stop_token_ids": [151645, 151643],
         "image_token_id": 151655,
         "native": "qwen3vl8b",
-        # Phase-1 protocol: PIECEWISE graphs for both arms.
+        # Phase-1 protocol: SD PIECEWISE graphs; AR keeps vLLM's native defaults
+        # (FULL_AND_PIECEWISE, automatic attention backend).
         "sd_cudagraph_mode": "PIECEWISE",
-        "ar_cudagraph_mode": "PIECEWISE",
+        "ar_cudagraph_mode": "FULL_AND_PIECEWISE",
         "patch": 16, "merge": 2,
     },
     "qwen36_35b": {

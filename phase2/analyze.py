@@ -131,10 +131,326 @@ def common_prefix(a, b) -> int:
     return n
 
 
+# --------------------------------------------------------------------------- tables
+
+NEW_COLUMNS = ["target_family", "tp_size", "method", "target_model", "drafter_repo", "drafter_rev",
+               "dataset_regime", "prompt_mode", "block_size", "batch_size", "n_images_or_frames",
+               "actual_visual_tokens_mean", "kv_preemption_count", "tpot_ms", "throughput_total_tok_s",
+               "oom_or_cap_flag"]
+PHASE1_COLUMNS = ["task", "budget", "horizon", "domain", "visual_tokens_min", "visual_tokens_mean",
+                  "visual_tokens_max", "token_exact_fraction", "n", "ar_seconds", "sd_seconds", "ar_mean_ms",
+                  "sd_mean_ms", "speedup", "ci95_low", "ci95_high", "ar_quality", "sd_quality",
+                  "ar_quality_delta_vs_highest"]
+EXTRA_COLUMNS = ["stage", "frames", "tau_plus_1", "ar_lambda_ms", "sd_lambda_v_ms", "ar_ttft_ms", "sd_ttft_ms",
+                 "ar_renderer_ms", "sd_renderer_ms", "ar_output_tokens_mean", "sd_output_tokens_mean",
+                 "ar_throughput_tok_s", "sd_throughput_tok_s", "ar_p95_latency_ms", "sd_p95_latency_ms",
+                 "ar_tpot_ms", "target_kv_pool_blocks", "max_scheduler_kv_usage_fraction",
+                 "worker_peak_reserved_bytes", "ar_kv_preemption_count", "error"]
+
+
+def bootstrap(pairs, field, seed=42, draws=2000):
+    clusters = defaultdict(list)
+    for a, s in pairs:
+        clusters[a["sample_id"]].append((a[field], s[field]))
+    keys = sorted(clusters)
+    if len(keys) < 2:
+        return None, None
+    rng = random.Random(seed)
+    ratios = []
+    for _ in range(draws):
+        ar = sd = 0.0
+        for _ in keys:
+            for x, y in clusters[keys[rng.randrange(len(keys))]]:
+                ar += x
+                sd += y
+        if sd > 0:
+            ratios.append(ar / sd)
+    ratios.sort()
+    return ratios[int(0.025 * len(ratios))], ratios[int(0.975 * len(ratios)) - 1]
+
+
+def quality(rows, mode):
+    if mode not in ("native_qa", "native_mcq"):
+        return None
+    scored = [int(letter(r.get("text")) == str(r.get("answer", "")).strip()[:1]) for r in rows
+              if r.get("answer") is not None]
+    return mean(scored) if scored else None
+
+
+def attach_answers(rows, manifest):
+    answers = {}
+    for samples in manifest["samples"].values():
+        for s in samples:
+            answers[s["id"]] = s.get("answer")
+    for r in rows:
+        sid = str(r.get("sample_id", "")).split("#")[0]
+        r["answer"] = answers.get(sid)
+
+
+def p95(values):
+    values = sorted(v for v in values if v is not None)
+    if not values:
+        return None
+    return values[min(len(values) - 1, int(math.ceil(0.95 * len(values))) - 1)]
+
+
+def bs1_summary(rows):
+    out = []
+    groups = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        groups[tuple(r.get(k) for k in KEY)][r["method"]].append(r)
+    for key, methods in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        ar = {(r["sample_id"], r["repeat"]): r for r in methods.get("ar", []) if r.get("status") == "complete"}
+        for method, values in sorted(methods.items()):
+            if method == "ar":
+                continue
+            good = [r for r in values if r.get("status") == "complete"]
+            bad = [r for r in values if r.get("status") != "complete"]
+            pairs = [(ar[(r["sample_id"], r["repeat"])], r) for r in good if (r["sample_id"], r["repeat"]) in ar]
+            base = dict(zip(KEY, key))
+            first = good[0] if good else (values[0] if values else {})
+            for domain, field in (("request", "e2e_ms"), ("decode", "decode_ms")):
+                usable = [(a, s) for a, s in pairs if a.get(field) is not None and s.get(field) is not None]
+                row = {k: first.get(k) for k in NEW_COLUMNS if k in first}
+                row.update(base)
+                row.update(stage=first.get("stage"), domain=domain, task=base["dataset_regime"],
+                           method=method, n=len(usable), horizon=None,
+                           oom_or_cap_flag=bool(bad) and any(b.get("oom_or_cap_flag") for b in bad),
+                           error=(bad[0].get("error") if bad else None))
+                if usable:
+                    ar_sum = sum(a[field] for a, _ in usable)
+                    sd_sum = sum(s[field] for _, s in usable)
+                    lo, hi = bootstrap(usable, field)
+                    vis = [s["visual_tokens"] for _, s in usable]
+                    rounds = sum(s.get("draft_rounds") or 0 for _, s in usable)
+                    accepted = sum(s.get("accepted_draft_tokens") or 0 for _, s in usable)
+                    row.update(
+                        visual_tokens_min=min(vis), visual_tokens_mean=mean(vis), visual_tokens_max=max(vis),
+                        actual_visual_tokens_mean=mean(vis),
+                        token_exact_fraction=mean([int(a["token_ids"] == s["token_ids"]) for a, s in usable]),
+                        ar_seconds=ar_sum / 1000.0, sd_seconds=sd_sum / 1000.0,
+                        ar_mean_ms=ar_sum / len(usable), sd_mean_ms=sd_sum / len(usable),
+                        speedup=ar_sum / sd_sum if sd_sum else None, ci95_low=lo, ci95_high=hi,
+                        tau_plus_1=(1 + accepted / rounds) if rounds else None,
+                        ar_lambda_ms=mean([a["decode_ms"] / (a["output_tokens"] - 1) for a, _ in usable
+                                           if a.get("decode_ms") and a["output_tokens"] > 1]),
+                        sd_lambda_v_ms=mean([s["decode_ms"] / s["draft_rounds"] for _, s in usable
+                                             if s.get("decode_ms") and s.get("draft_rounds")]),
+                        ar_ttft_ms=mean([a["ttft_ms"] for a, _ in usable]),
+                        sd_ttft_ms=mean([s["ttft_ms"] for _, s in usable]),
+                        ar_renderer_ms=mean([a.get("renderer_ms") for a, _ in usable]),
+                        sd_renderer_ms=mean([s.get("renderer_ms") for _, s in usable]),
+                        ar_output_tokens_mean=mean([a["output_tokens"] for a, _ in usable]),
+                        sd_output_tokens_mean=mean([s["output_tokens"] for _, s in usable]),
+                        tpot_ms=mean([s.get("tpot_ms") for _, s in usable]),
+                        ar_tpot_ms=mean([a.get("tpot_ms") for a, _ in usable]),
+                        kv_preemption_count=sum(s.get("kv_preemption_count") or 0 for _, s in usable),
+                        max_scheduler_kv_usage_fraction=max((s.get("max_scheduler_kv_usage_fraction") or 0)
+                                                            for _, s in usable),
+                        worker_peak_reserved_bytes=max((s.get("worker_peak_reserved_bytes") or 0)
+                                                       for _, s in usable),
+                        target_kv_pool_blocks=first.get("target_kv_pool_blocks"),
+                        ar_quality=quality([a for a, _ in usable], base["prompt_mode"]),
+                        sd_quality=quality([s for _, s in usable], base["prompt_mode"]))
+                out.append(row)
+    return out
+
+
+def bs_summary(rows):
+    """Stage-2 rows: one batch per (cell, repeat); throughput = output tokens / batch wall."""
+    out = []
+    batches = defaultdict(list)
+    for r in rows:
+        batches[(r["target"], r["method"], r["dataset_regime"], r["prompt_mode"], r["budget"], r["frames"],
+                 r["block_size"], r["batch_size"])].append(r)
+    agg = {}
+    for key, values in batches.items():
+        good = [r for r in values if r.get("status") == "complete"]
+        bad = [r for r in values if r.get("status") != "complete"]
+        reps = defaultdict(list)
+        for r in good:
+            reps[r["repeat"]].append(r)
+        thr = [sum(x["output_tokens"] for x in rs) / (rs[0]["batch_wall_ms"] / 1000.0) for rs in reps.values()]
+        summaries = [rs[0].get("batch_summary") or {} for rs in reps.values()]
+        rounds = sum(s.get("draft_rounds") or 0 for s in summaries)
+        accepted = sum(s.get("accepted_draft_tokens") or 0 for s in summaries)
+        agg[key] = {
+            "first": good[0] if good else (values[0] if values else {}), "bad": bad, "n": len(good),
+            "throughput": mean(thr), "p95": p95([r.get("e2e_ms") for r in good]),
+            "tpot": mean([r.get("tpot_ms") for r in good]),
+            "tau": (1 + accepted / rounds) if rounds else None,
+            "preempt": max((s.get("kv_preemption_count") or 0) for s in summaries) if summaries else None,
+            "kv_max": max((s.get("max_scheduler_kv_usage_fraction") or 0) for s in summaries) if summaries else None,
+            "peak": max((r.get("worker_peak_reserved_bytes") or 0) for r in good) if good else None,
+            "blocks": good[0].get("target_kv_pool_blocks") if good else None,
+            "vis": mean([r["visual_tokens"] for r in good]),
+            "out_tokens": mean([r["output_tokens"] for r in good]),
+        }
+    for key, value in sorted(agg.items(), key=lambda kv: str(kv[0])):
+        target, method, regime, mode, budget, frames, block, bs = key
+        ar = agg.get((target, "ar", regime, mode, budget, frames, block if method == "ar" else 8, bs)) or \
+            agg.get((target, "ar", regime, mode, budget, frames, 8, bs))
+        first = value["first"]
+        row = {k: first.get(k) for k in NEW_COLUMNS if k in first}
+        row.update(stage=first.get("stage"), domain="batch_throughput", task=regime, dataset_regime=regime,
+                   prompt_mode=mode, budget=budget, frames=frames, block_size=block, batch_size=bs,
+                   method=method, target=target, n=value["n"],
+                   throughput_total_tok_s=value["throughput"], tpot_ms=value["tpot"],
+                   sd_p95_latency_ms=value["p95"], tau_plus_1=value["tau"],
+                   kv_preemption_count=value["preempt"], max_scheduler_kv_usage_fraction=value["kv_max"],
+                   worker_peak_reserved_bytes=value["peak"], target_kv_pool_blocks=value["blocks"],
+                   actual_visual_tokens_mean=value["vis"], visual_tokens_mean=value["vis"],
+                   sd_output_tokens_mean=value["out_tokens"], sd_throughput_tok_s=value["throughput"],
+                   oom_or_cap_flag=bool(value["bad"]) or value["n"] == 0,
+                   error=(value["bad"][0].get("error") if value["bad"] else None))
+        if ar and ar["throughput"] and value["throughput"]:
+            row.update(speedup=value["throughput"] / ar["throughput"], ar_throughput_tok_s=ar["throughput"],
+                       ar_p95_latency_ms=ar["p95"], ar_tpot_ms=ar["tpot"], ar_kv_preemption_count=ar["preempt"],
+                       ar_output_tokens_mean=ar["out_tokens"])
+        out.append(row)
+    return out
+
+
+def write_csv(path: Path, rows: list, columns: list):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+
+def decomposition(rows, diag_rows):
+    """Per (cell, method): TTFT / decode split, per-step cost, tau; diagnostic verify vs draft split."""
+    out = []
+    groups = defaultdict(list)
+    for r in rows:
+        if r.get("status") == "complete" and int(r.get("batch_size") or 1) == 1:
+            groups[tuple(r.get(k) for k in KEY) + (r["method"],)].append(r)
+    diag = defaultdict(list)
+    for r in diag_rows:
+        if r.get("status") == "complete" and r.get("stage_timers_ms"):
+            diag[tuple(r.get(k) for k in KEY) + (r["method"],)].append(r)
+    for key in sorted(set(groups) | set(diag), key=str):
+        values = groups.get(key, [])
+        row = dict(zip(KEY + ("method",), key))
+        row["n"] = len(values)
+        if values:
+            rounds = sum(v.get("draft_rounds") or 0 for v in values)
+            accepted = sum(v.get("accepted_draft_tokens") or 0 for v in values)
+            row.update(
+                target_family=values[0]["target_family"], visual_tokens_mean=mean([v["visual_tokens"] for v in values]),
+                ttft_ms=mean([v["ttft_ms"] for v in values]), decode_ms=mean([v["decode_ms"] for v in values]),
+                e2e_ms=mean([v["e2e_ms"] for v in values]), renderer_ms=mean([v.get("renderer_ms") for v in values]),
+                output_tokens=mean([v["output_tokens"] for v in values]),
+                step_ms=mean([(v["decode_ms"] / v["draft_rounds"]) if v.get("draft_rounds")
+                              else (v["decode_ms"] / (v["output_tokens"] - 1) if v["output_tokens"] > 1 else None)
+                              for v in values if v.get("decode_ms")]),
+                tau_plus_1=(1 + accepted / rounds) if rounds else (1.0 if key[-1] == "ar" else None),
+                draft_rounds_mean=(rounds / len(values)) if rounds else None)
+        dvals = diag.get(key, [])
+        if dvals:
+            def per_round(label):
+                total = []
+                for v in dvals:
+                    timers = v["stage_timers_ms"]
+                    calls = timers.get("target_forward") or []
+                    steps = max(1, len(calls) - 1)
+                    total.append(sum(timers.get(label) or []) / steps)
+                return mean(total)
+
+            def later_forward(v):
+                calls = v["stage_timers_ms"].get("target_forward") or []
+                return (sum(calls[1:]) / max(1, len(calls) - 1)) if len(calls) > 1 else None
+
+            row.update(
+                diag_n=len(dvals),
+                diag_vision_encoder_ms=mean([sum(v["stage_timers_ms"].get("vision_encoder") or []) for v in dvals]),
+                diag_initial_target_forward_ms=mean([(v["stage_timers_ms"].get("target_forward") or [None])[0]
+                                                     for v in dvals]),
+                diag_target_verify_ms_per_step=mean([later_forward(v) for v in dvals]),
+                diag_draft_proposer_ms_per_step=per_round("draft_proposer"),
+                diag_draft_forward_ms_per_step=per_round("draft_forward"),
+                diag_draft_context_kv_ms_per_step=per_round("draft_context_kv"),
+                diag_selector_or_sampler_ms_per_step=per_round("draft_sample_or_selector"),
+                diag_target_sampler_ms_per_step=per_round("sampler"),
+                diag_target_lm_head_ms_per_step=per_round("target_lm_head"))
+            verify = row.get("diag_target_verify_ms_per_step") or 0
+            draft = row.get("diag_draft_proposer_ms_per_step") or 0
+            if verify + draft:
+                row["diag_draft_share_of_step"] = draft / (verify + draft)
+        out.append(row)
+    return out
+
+
+def diagnostic_stages(diag_rows):
+    out = []
+    for v in diag_rows:
+        timers = v.get("stage_timers_ms")
+        if v.get("status") != "complete" or not timers:
+            continue
+        forward = timers.get("target_forward") or []
+        out.append({
+            "target": v["target"], "method": v["method"], "arm": v.get("arm"), "dataset_regime": v["dataset_regime"],
+            "prompt_mode": v["prompt_mode"], "visual_budget": v["budget"], "frames": v["frames"],
+            "sample_id": v["sample_id"], "repeat": v["repeat"], "visual_tokens": v["visual_tokens"],
+            "renderer_and_mm_prepare_ms": v.get("renderer_ms"),
+            "vision_encoder_ms": sum(timers.get("vision_encoder") or []),
+            "initial_target_forward_ms": forward[0] if forward else None,
+            "later_target_forwards_ms": sum(forward[1:]), "target_forward_calls": len(forward),
+            "sampler_ms": sum(timers.get("sampler") or []), "target_lm_head_ms": sum(timers.get("target_lm_head") or []),
+            "draft_proposer_inclusive_ms": sum(timers.get("draft_proposer") or []),
+            "draft_context_kv_ms": sum(timers.get("draft_context_kv") or []),
+            "draft_forward_ms": sum(timers.get("draft_forward") or []),
+            "draft_sample_or_selector_ms": sum(timers.get("draft_sample_or_selector") or []),
+            "runner_preprocess_inclusive_ms": sum(timers.get("runner_preprocess_inclusive") or []),
+            "target_kv_pool_blocks": v.get("target_kv_pool_blocks"),
+            "max_scheduler_kv_usage_fraction": v.get("max_scheduler_kv_usage_fraction"),
+            "worker_peak_reserved_bytes": v.get("worker_peak_reserved_bytes"),
+            "output_tokens": v["output_tokens"], "draft_rounds": v.get("draft_rounds"),
+            "accepted_draft_tokens": v.get("accepted_draft_tokens"), "e2e_ms": v["e2e_ms"]})
+    return out
+
+
+def tables() -> dict:
+    runs = settings.runs_root()
+    manifest = json.loads((runs / "manifest.json").read_text())
+    stage_rows = defaultdict(list)
+    for run_dir in sorted(p for p in runs.iterdir() if (p / "rows").is_dir()):
+        rows = load_rows(run_dir)
+        attach_answers(rows, manifest)
+        stage_rows[run_dir.name] = rows
+    bs1 = [r for name in ("stage1a", "stage1b") for r in stage_rows.get(name, [])]
+    bs = [r for name in ("stage2a", "stage2b") for r in stage_rows.get(name, [])]
+    diag = [r for name, rows in stage_rows.items() if name.startswith("stage3") for r in rows
+            if r.get("stage_timers_ms")]
+    sweep = [r for name, rows in stage_rows.items() if name.startswith("stage3") for r in rows
+             if str(r.get("job_id", "")).find("_bsweep") >= 0]
+    results = settings.results_root()
+    columns = PHASE1_COLUMNS + NEW_COLUMNS + EXTRA_COLUMNS
+    summary = bs1_summary(bs1) + bs_summary(bs)
+    write_csv(results / "summary.csv", summary, ["target"] + columns)
+    dec = decomposition(bs1, diag)
+    write_csv(results / "decomposition.csv", dec, sorted({k for r in dec for k in r}, key=lambda k: (
+        k not in KEY + ("method",), k)))
+    stages = diagnostic_stages(diag)
+    if stages:
+        write_csv(results / "diagnostic_stages.csv", stages, list(stages[0]))
+    if sweep:
+        rows = bs1_summary([r for r in sweep if int(r.get("batch_size") or 1) == 1]) + \
+            bs_summary([r for r in sweep if int(r.get("batch_size") or 1) > 1])
+        write_csv(results / "block_sweep.csv", rows, ["target"] + columns)
+    return {"summary_rows": len(summary), "decomposition_rows": len(dec), "diagnostic_rows": len(stages),
+            "block_sweep_rows": len(sweep)}
+
+
 def main(argv=None) -> int:
     args = argv or sys.argv[1:]
     if args[0] == "stage0":
         print(json.dumps(stage0(Path(args[1])), indent=1))
+        return 0
+    if args[0] == "tables":
+        print(json.dumps(tables(), indent=1))
         return 0
     raise SystemExit("unknown command %s" % args[0])
 
