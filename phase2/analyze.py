@@ -98,6 +98,26 @@ def stage0(run_dir: Path) -> dict:
                 "tau_plus_1": (1 + summary.get("accepted_draft_tokens", 0) / rounds) if rounds else None,
                 "throughput_tok_s": sum(r["output_tokens"] for r in batch.values())
                 / (next(iter(batch.values()))["batch_wall_ms"] / 1000.0)})
+    # BS=1 parity: patched adapter vs the unmodified upstream adapter, same requests.
+    report["parity"] = []
+    for (t, m, cid), base in sorted(by.items()):
+        if not cid.endswith(".orig"):
+            continue
+        patched = by.get((t, m, cid[:-len(".orig")]), {})
+        keys = [k for k in base if k in patched]
+        report["parity"].append({
+            "target": t, "method": m, "cell": cid, "n": len(keys),
+            "token_identical": sum(int(base[k]["token_ids"] == patched[k]["token_ids"]) for k in keys),
+            "rounds_identical": sum(int(base[k].get("draft_rounds") == patched[k].get("draft_rounds")) for k in keys)})
+    # Control: AR at BS=4 vs AR at BS=1 (BF16 batch-shape effect without any drafter).
+    report["ar_batch_control"] = []
+    for (t, m, cid), batch in sorted(by.items()):
+        if m != "ar" or not cid.endswith(".bscheck"):
+            continue
+        single = by.get((t, "ar", "coco_long_form.long_desc.v1024.f1.bs1.smoke"), {})
+        keys = [k for k in batch if (k[0], 0) in single]
+        report["ar_batch_control"].append({"target": t, "n": len(keys), "bs4_equals_bs1": sum(
+            int(batch[k]["token_ids"] == single[(k[0], 0)]["token_ids"]) for k in keys)})
     gate = defaultdict(list)
     for r in rows:
         if r["cell_id"].endswith(".gate"):

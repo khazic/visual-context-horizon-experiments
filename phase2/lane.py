@@ -55,8 +55,10 @@ def job_env(job: dict) -> dict:
     env["VLLM_CACHE_ROOT"] = str(scratch / "vllm" / ("lane" + lane))
     env.pop("VCH2_ADAPTER_BOOTSTRAP", None)
     if job["method"] != "ar":
-        env["VCH2_ADAPTER_BOOTSTRAP"] = str(settings.REPO / "phase2" / "native" / FAMILY[job["target"]]
-                                            / BOOT[job["method"]])
+        # native_root: run an unmodified upstream adapter family (BS=1 parity check).
+        root = Path(job["native_root"]) if job.get("native_root") else \
+            settings.REPO / "phase2" / "native" / FAMILY[job["target"]]
+        env["VCH2_ADAPTER_BOOTSTRAP"] = str(root / BOOT[job["method"]])
         if job["target"] == "qwen36_35b":
             env["Q36_DRAFT_CUDAGRAPH"] = "PIECEWISE"
     if job.get("dspark_conf_threshold") is not None:

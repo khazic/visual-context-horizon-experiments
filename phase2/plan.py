@@ -83,25 +83,45 @@ def batch_check_cells():
                  suffix=".bscheck")]
 
 
+ORIGINAL_NATIVE = {
+    # Unmodified upstream adapter families (batch-1, K=7) for the BS=1 parity check.
+    A: "/llm-align/liuchonghan/VelaDraft-q3vlcont-eval/research/qwen3vl8b_cont_mmspec/native",
+    B: "/llm-align/liuchonghan/runs/vch/repo/vendor/veladraft/research/qwen36_native_vllm",
+}
+
+
+def orig(stage, target, method, gpus, cells):
+    import os
+    root = os.environ.get("P2_ORIG_NATIVE_%s" % ("A" if target == A else "B"), ORIGINAL_NATIVE[target])
+    cells = [dict(c, cell_id=c["cell_id"] + ".orig") for c in cells]
+    return job(stage, target, method, gpus, cells, tag="_orig", native_root=root)
+
+
 def stage0():
     s = "stage0"
     gate = [cell("coco_gate", "long_desc", 1280, n=24, repeats=2, pool="coco_gate", suffix=".gate")]
     sm = smoke_cells(4)
+    parity = sm[:2]
+    bs4 = batch_check_cells()
     return {
         "g0": {"gpus": [0], "jobs": [job(s, A, "ar", "0", sm), job(s, A, "dflash", "0", sm),
-                                      job(s, A, "dflash", "0", batch_check_cells(), tag="_bs4", max_num_seqs=4),
+                                      orig(s, A, "dflash", "0", parity),
+                                      job(s, A, "dflash", "0", bs4, tag="_bs4", max_num_seqs=4),
+                                      job(s, A, "ar", "0", bs4, tag="_bs4", max_num_seqs=4),
                                       job(s, A, "ar", "0", gate, tag="_gate")]},
-        "g1": {"gpus": [1], "jobs": [job(s, A, "dflash2", "1", sm), job(s, A, "dspark", "1", sm),
-                                      job(s, A, "dspark", "1", batch_check_cells(), tag="_bs4", max_num_seqs=4),
-                                      job(s, A, "dflash2", "1", batch_check_cells(), tag="_bs4", max_num_seqs=4),
+        "g1": {"gpus": [1], "jobs": [job(s, A, "dflash2", "1", sm), orig(s, A, "dflash2", "1", parity),
+                                      job(s, A, "dspark", "1", sm), orig(s, A, "dspark", "1", parity),
+                                      job(s, A, "dspark", "1", bs4, tag="_bs4", max_num_seqs=4),
+                                      job(s, A, "dflash2", "1", bs4, tag="_bs4", max_num_seqs=4),
                                       job(s, A, "dflash", "1", gate, tag="_gate")]},
         "g23": {"gpus": [2, 3], "jobs": [job(s, B, "ar", "2,3", sm),
-                                          job(s, B, "ar", "2,3", batch_check_cells(), tag="_bs4", max_num_seqs=4)]},
-        "g45": {"gpus": [4, 5], "jobs": [job(s, B, "dflash", "4,5", sm),
-                                          job(s, B, "dflash", "4,5", batch_check_cells(), tag="_bs4", max_num_seqs=4)]},
-        "g67": {"gpus": [6, 7], "jobs": [job(s, B, "dflash2", "6,7", sm), job(s, B, "dspark", "6,7", sm),
-                                          job(s, B, "dspark", "6,7", batch_check_cells(), tag="_bs4", max_num_seqs=4),
-                                          job(s, B, "dflash2", "6,7", batch_check_cells(), tag="_bs4", max_num_seqs=4)]},
+                                          job(s, B, "ar", "2,3", bs4, tag="_bs4", max_num_seqs=4)]},
+        "g45": {"gpus": [4, 5], "jobs": [job(s, B, "dflash", "4,5", sm), orig(s, B, "dflash", "4,5", parity),
+                                          job(s, B, "dflash", "4,5", bs4, tag="_bs4", max_num_seqs=4)]},
+        "g67": {"gpus": [6, 7], "jobs": [job(s, B, "dflash2", "6,7", sm), orig(s, B, "dflash2", "6,7", parity),
+                                          job(s, B, "dspark", "6,7", sm), orig(s, B, "dspark", "6,7", parity),
+                                          job(s, B, "dspark", "6,7", bs4, tag="_bs4", max_num_seqs=4),
+                                          job(s, B, "dflash2", "6,7", bs4, tag="_bs4", max_num_seqs=4)]},
     }
 
 
