@@ -154,6 +154,115 @@ def stage2b():
     return lanes
 
 
+def stage3_points(target):
+    """High-pressure points picked from Stage 1/2 (P2_S3_POINTS json, per target).
+
+    {"qwen3vl_8b": {"high_v": [task, mode, budget, frames], "high_bs": [task, mode, budget, frames, bs]}, ...}
+    """
+    import os
+    points = json.loads(os.environ.get("P2_S3_POINTS") or "{}").get(target) or {}
+    high_v = points.get("high_v") or ["mmlongbench", "long_summary", 16384, 16]
+    high_bs = points.get("high_bs") or ["coco_long_form", "long_desc", 512, 1, 32]
+    return high_v, high_bs
+
+
+def point_cells(high_v, high_bs, n_v=32, suffix=""):
+    t, m, b, f = high_v
+    tb, mb, bb, fb, bs = high_bs
+    v_cell = cell(t, m, b, f, n=n_v, repeats=2, suffix=".hv" + suffix)
+    bs_cell = cell(tb, mb, bb, fb, n=max(settings.STAGE2["min_requests"], 2 * bs), repeats=2, batch_size=bs,
+                   warmup="batch", suffix=".hbs" + suffix)
+    return v_cell, bs_cell, bs
+
+
+def diag_cells():
+    picks = [("coco_long_form", "long_desc", 512, 1), ("coco_long_form", "long_desc", 2048, 1),
+             ("coco_long_form", "long_desc", 8192, 1), ("hrbench_8k", "long_desc", 1024, 1),
+             ("hrbench_8k", "long_desc", 4096, 1), ("hrbench_8k", "long_desc", 8192, 1),
+             ("mmlongbench", "long_summary", 2048, 4), ("mmlongbench", "long_summary", 8192, 16),
+             ("mmlongbench", "long_summary", 16384, 16), ("videomme", "long_desc", 2048, 16),
+             ("videomme", "long_desc", 8192, 64), ("videomme", "long_desc", 16384, 64)]
+    return [cell(t, m, b, f, n=8, repeats=1, suffix=".diag") for t, m, b, f in picks]
+
+
+def sweep_jobs(stage, target, method, gpus, blocks, high_v, high_bs):
+    jobs = []
+    v_cell, bs_cell, bs = point_cells(high_v, high_bs)
+    for block in blocks:
+        k = block - 1
+        tag = "_bsweep_b%d" % block
+        jobs.append(job(stage, target, method, gpus, [dict(v_cell, cell_id=v_cell["cell_id"] + ".b%d" % block)],
+                        tag=tag + "_hv", spec_k=k))
+        jobs.append(job(stage, target, method, gpus, [dict(bs_cell, cell_id=bs_cell["cell_id"] + ".b%d" % block)],
+                        tag=tag + "_hbs", spec_k=k, max_num_seqs=bs))
+    return jobs
+
+
+def ablation_jobs(stage, target, gpus, high_v, high_bs, thresholds=(None, 0.3, 0.5, 0.7)):
+    jobs = []
+    v_cell, bs_cell, bs = point_cells(high_v, high_bs, n_v=32, suffix=".conf")
+    for t in thresholds:
+        tag = "_conf_off" if t is None else "_conf_t%02d" % int(round(100 * t))
+        for c, seqs, side in ((v_cell, 1, "hv"), (bs_cell, bs, "hbs")):
+            jobs.append(job(stage, target, "dspark", gpus, [dict(c, cell_id=c["cell_id"] + tag)],
+                            tag="%s_%s" % (tag, side), max_num_seqs=seqs, async_scheduling=False,
+                            dspark_conf_threshold=t))
+    # Matching AR under the same synchronous scheduling.
+    for c, seqs, side in ((v_cell, 1, "hv"), (bs_cell, bs, "hbs")):
+        jobs.append(job(stage, target, "ar", gpus, [dict(c, cell_id=c["cell_id"] + "_conf_off")],
+                        tag="_conf_ar_%s" % side, max_num_seqs=seqs, async_scheduling=False))
+    return jobs
+
+
+def profile_jobs(stage, target, gpus, high_v, run_dir_hint="profile"):
+    jobs = []
+    t, m, b, f = high_v
+    c = cell(t, m, b, f, n=2, repeats=1, suffix=".prof")
+    for method in settings.METHODS:
+        jid_tag = "_profile"
+        j = job(stage, target, method, gpus, [c], tag=jid_tag)
+        j["profile_dir"] = "__RUN__/profile/%s" % j["job_id"]
+        j["profile_active"] = 5
+        jobs.append(j)
+    return jobs
+
+
+def diag_jobs(stage, target, gpus, methods):
+    return [dict(job(stage, target, m, gpus, diag_cells(), tag="_diag"), diagnostic=True) for m in methods]
+
+
+def stage3a():
+    s = "stage3"
+    hv, hbs = stage3_points(A)
+    v_cell, bs_cell, bs = point_cells(hv, hbs)
+    ar = [job(s, A, "ar", "4", [v_cell], tag="_ar_hv"), job(s, A, "ar", "4", [bs_cell], tag="_ar_hbs",
+                                                             max_num_seqs=bs)]
+    return {
+        "g0": {"gpus": [0], "jobs": sweep_jobs(s, A, "dflash", "0", [2, 4], hv, hbs)},
+        "g1": {"gpus": [1], "jobs": sweep_jobs(s, A, "dflash", "1", [8, 16], hv, hbs)},
+        "g2": {"gpus": [2], "jobs": sweep_jobs(s, A, "dflash2", "2", [2, 4], hv, hbs)},
+        "g3": {"gpus": [3], "jobs": sweep_jobs(s, A, "dflash2", "3", [8, 16], hv, hbs)},
+        "g4": {"gpus": [4], "jobs": ar + diag_jobs(s, A, "4", ["ar"])},
+        "g5": {"gpus": [5], "jobs": diag_jobs(s, A, "5", ["dflash", "dflash2"])},
+        "g6": {"gpus": [6], "jobs": diag_jobs(s, A, "6", ["dspark"]) + profile_jobs(s, A, "6", hv)},
+        "g7": {"gpus": [7], "jobs": ablation_jobs(s, A, "7", hv, hbs)},
+    }
+
+
+def stage3b():
+    s = "stage3"
+    hv, hbs = stage3_points(B)
+    v_cell, bs_cell, bs = point_cells(hv, hbs)
+    ar = [job(s, B, "ar", "4,5", [v_cell], tag="_ar_hv"), job(s, B, "ar", "4,5", [bs_cell], tag="_ar_hbs",
+                                                               max_num_seqs=bs)]
+    return {
+        "g01": {"gpus": [0, 1], "jobs": sweep_jobs(s, B, "dflash", "0,1", [2, 4, 8, 16], hv, hbs)},
+        "g23": {"gpus": [2, 3], "jobs": sweep_jobs(s, B, "dflash2", "2,3", [2, 4, 8, 16], hv, hbs)},
+        "g45": {"gpus": [4, 5], "jobs": ar + diag_jobs(s, B, "4,5", list(settings.METHODS))},
+        "g67": {"gpus": [6, 7], "jobs": ablation_jobs(s, B, "6,7", hv, hbs) + profile_jobs(s, B, "6,7", hv)},
+    }
+
+
 def debug():
     s = "debug"
     sm = [cell("coco_long_form", "long_desc", 1024, n=2, repeats=1, suffix=".smoke")]
@@ -162,13 +271,16 @@ def debug():
 
 
 STAGES = {"debug": debug, "stage0": stage0, "stage1a": stage1a, "stage1b": stage1b, "stage2a": stage2a,
-          "stage2b": stage2b}
+          "stage2b": stage2b, "stage3a": stage3a, "stage3b": stage3b}
 
 
 def write(stage: str, run_dir: Path, lanes: dict = None) -> list:
     lanes = lanes if lanes is not None else STAGES[stage]()
     (run_dir / "lanes").mkdir(parents=True, exist_ok=True)
     for lane_id, spec in lanes.items():
+        for j in spec["jobs"]:
+            if str(j.get("profile_dir", "")).startswith("__RUN__"):
+                j["profile_dir"] = str(run_dir) + j["profile_dir"][len("__RUN__"):]
         (run_dir / "lanes" / ("%s.json" % lane_id)).write_text(json.dumps(dict(spec, lane=lane_id), indent=1))
     (run_dir / "plan.json").write_text(json.dumps({"stage": stage, "lanes": sorted(lanes)}, indent=1))
     return sorted(lanes)

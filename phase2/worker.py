@@ -137,7 +137,9 @@ def engine_kwargs(job: dict) -> dict:
         kwargs["profiler_config"] = dict(
             profiler="torch", torch_profiler_dir=job["profile_dir"],
             torch_profiler_with_stack=False, torch_profiler_record_shapes=False,
-            torch_profiler_with_memory=False, torch_profiler_dump_cuda_time_total=False)
+            torch_profiler_with_memory=False, torch_profiler_dump_cuda_time_total=False,
+            ignore_frontend=True, delay_iterations=int(job.get("profile_delay", 24)),
+            warmup_iterations=0, active_iterations=int(job.get("profile_active", 5)))
     if job["method"] == "ar":
         graph = target["ar_cudagraph_mode"]
         if graph != "FULL_AND_PIECEWISE":
@@ -246,14 +248,27 @@ def run_batch(llm, params, requests, capture):
     return outputs, started, ended
 
 
+def capture_key(capture, rid: str, single: bool):
+    """Engine-core request ids carry a suffix; map the client id onto them."""
+    if rid in capture.first:
+        return rid
+    for key in capture.first:
+        if key.startswith(rid + "-") or key.startswith(rid + "_") or key.endswith("-" + rid):
+            return key
+    if single and len(capture.first) == 1:
+        return next(iter(capture.first))
+    return rid
+
+
 def rows_for(job, cell, samples, outputs, started, ended, capture, repeat, image_token, timers=None):
     rows = []
     batch_ms = (ended - started) / 1e6
     for sample, output in zip(samples, outputs):
         generated = output.outputs[0]
         rid = output.request_id
+        key = capture_key(capture, rid, len(samples) == 1)
         n_out = len(generated.token_ids)
-        first, last = capture.first.get(rid), capture.last.get(rid)
+        first, last = capture.first.get(key), capture.last.get(key)
         ttft_ms = (first - started) / 1e6 if first else None
         decode_ms = (last - first) / 1e6 if first and last else None
         prompt_ids = output.prompt_token_ids or []

@@ -84,12 +84,23 @@ def fetch(url: str, dest: Path, size: int = None, parts: int = 8, hf: bool = Tru
                 part.unlink()
                 have = 0
             # Restart a connection that stalls: the proxy leaves some streams
-            # crawling far below the per-connection cap.
-            command = (["curl", "-sSL", "--fail", "--retry", "5", "--speed-limit", "500000",
-                        "--speed-time", "20", "-r", "%d-%d" % (start + have, end)]
-                       + headers + [url])
-            with open(part, "ab") as handle:
-                subprocess.run(command, stdout=handle, check=False)
+            # crawling far below the per-connection cap.  Only a 206 partial
+            # response is appended (a server that ignores Range sends the whole
+            # file from byte 0, which must not land in the middle of a part).
+            chunk = part.with_name(part.name + ".try")
+            command = (["curl", "-sSL", "--retry", "5", "--speed-limit", "500000",
+                        "--speed-time", "20", "-w", "%{http_code}", "-o", str(chunk),
+                        "-r", "%d-%d" % (start + have, end)] + headers + [url])
+            status = subprocess.run(command, capture_output=True, text=True, check=False).stdout.strip()
+            if chunk.is_file():
+                if status.endswith("206") and chunk.stat().st_size <= want - have:
+                    with open(part, "ab") as handle, open(chunk, "rb") as src:
+                        while True:
+                            block = src.read(16 << 20)
+                            if not block:
+                                break
+                            handle.write(block)
+                chunk.unlink()
             time.sleep(min(10, attempt))
         raise RuntimeError("part %d of %s failed" % (index, dest))
 
@@ -120,13 +131,37 @@ def hf_json(path: str) -> dict:
         return json.load(response)
 
 
+def lfs_sha256(repo: str, revision: str, filename: str, kind: str):
+    prefix = "models" if kind == "model" else "datasets"
+    url = "%s/api/%s/%s/paths-info/%s" % (HF, prefix, repo, revision)
+    request = urllib.request.Request(url, data=json.dumps({"paths": [filename]}).encode(),
+                                     headers={"Content-Type": "application/json"})
+    if _token():
+        request.add_header("Authorization", "Bearer %s" % _token())
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            entry = json.load(response)[0]
+        return (entry.get("lfs") or {}).get("oid")
+    except Exception:
+        return None
+
+
 def hf_file(repo: str, revision: str, filename: str, dest: Path, kind: str = "model",
             parts: int = 8) -> dict:
     prefix = "" if kind == "model" else "datasets/"
     url = "%s/%s%s/resolve/%s/%s" % (HF, prefix, repo, revision, filename)
-    fetch(url, dest, parts=parts, hf=True)
+    expected = lfs_sha256(repo, revision, filename, kind)
+    for attempt in range(3):
+        fetch(url, dest, parts=parts, hf=True)
+        digest = sha256(dest)
+        if expected is None or digest == expected:
+            break
+        print("sha256 mismatch for %s (attempt %d); refetching" % (dest, attempt), flush=True)
+        dest.unlink()
+    else:
+        raise RuntimeError("sha256 mismatch for %s" % dest)
     return {"repo": repo, "revision": revision, "file": filename, "path": str(dest),
-            "size": dest.stat().st_size, "sha256": sha256(dest)}
+            "size": dest.stat().st_size, "sha256": digest, "lfs_sha256": expected}
 
 
 def drafters(root: Path) -> list:
