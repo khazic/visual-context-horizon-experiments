@@ -365,9 +365,9 @@ def main(argv=None) -> int:
                             stop_token_ids=list(target["stop_token_ids"]))
     meta = {"job": job, "started": stamp(), "engine_kwargs": None, "status": "starting"}
     kwargs = engine_kwargs(job)
-    meta["engine_kwargs"] = {k: (v if isinstance(v, (str, int, float, bool, dict, list, type(None))) else str(v))
-                             for k, v in kwargs.items()}
-    meta_path.write_text(json.dumps(meta, indent=1))
+    # Snapshot now: vLLM mutates nested config dicts (adds ModelConfig objects).
+    meta["engine_kwargs"] = json.loads(json.dumps(kwargs, default=str))
+    meta_path.write_text(json.dumps(meta, indent=1, default=str))
     t0 = time.time()
     try:
         llm = LLM(**kwargs)
@@ -381,7 +381,7 @@ def main(argv=None) -> int:
                     row["engine_start_failed"] = True
                     handle.write(json.dumps(row) + "\n")
         meta.update(status="engine_failed", error=str(error)[:2000], oom=is_oom(error))
-        meta_path.write_text(json.dumps(meta, indent=1))
+        meta_path.write_text(json.dumps(meta, indent=1, default=str))
         return 3 if is_oom(error) else 2
     meta["startup_seconds"] = round(time.time() - t0, 1)
     try:
@@ -389,7 +389,7 @@ def main(argv=None) -> int:
     except Exception as error:
         meta["worker_info"] = {"error": str(error)[:300]}
     meta["status"] = "running"
-    meta_path.write_text(json.dumps(meta, indent=1))
+    meta_path.write_text(json.dumps(meta, indent=1, default=str))
     capture = Capture(llm)
     diagnostic = bool(job.get("diagnostic"))
     if diagnostic:
@@ -466,7 +466,7 @@ def main(argv=None) -> int:
                 engine_dead = True
     meta["status"] = "engine_dead" if engine_dead else "done"
     meta["finished"] = stamp()
-    meta_path.write_text(json.dumps(meta, indent=1))
+    meta_path.write_text(json.dumps(meta, indent=1, default=str))
     try:
         llm.llm_engine.engine_core.shutdown()
     except Exception:
