@@ -27,6 +27,9 @@ class Phase2Worker:
         cache = getattr(getattr(runner, "cache_config", None), "num_gpu_blocks", None)
         if cache:
             info["num_gpu_blocks"] = int(cache)
+        stats = getattr(runner, "_vch2_conf_stats", None)
+        if stats:
+            info["dspark_conf_stats"] = dict(stats)
         return info
 
     def vch2_reset_peak(self) -> bool:

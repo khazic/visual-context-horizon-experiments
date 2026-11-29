@@ -154,7 +154,15 @@ def stage2b():
     return lanes
 
 
-STAGES = {"stage0": stage0, "stage1a": stage1a, "stage1b": stage1b, "stage2a": stage2a, "stage2b": stage2b}
+def debug():
+    s = "debug"
+    sm = [cell("coco_long_form", "long_desc", 1024, n=2, repeats=1, suffix=".smoke")]
+    return {"g0": {"gpus": [0], "jobs": [job(s, A, "ar", "0", sm), job(s, A, "dspark", "0", sm),
+                                          job(s, A, "dspark", "0", batch_check_cells(), tag="_bs4", max_num_seqs=4)]}}
+
+
+STAGES = {"debug": debug, "stage0": stage0, "stage1a": stage1a, "stage1b": stage1b, "stage2a": stage2a,
+          "stage2b": stage2b}
 
 
 def write(stage: str, run_dir: Path, lanes: dict = None) -> list:

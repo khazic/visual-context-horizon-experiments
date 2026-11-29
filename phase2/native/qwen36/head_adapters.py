@@ -156,6 +156,9 @@ def _build_classes():
                 if method == "dspark":
                     self.markov_head = MarkovHead(dtype)
                     self.confidence_head = ConfidenceHead(dtype)
+                    self.want_confidence = bool(
+                        __import__("os").environ.get("VCH2_DSPARK_CONF_THRESHOLD"))
+                    self.last_confidence = None
                 else:
                     self.prefix_gru = nn.GRU(input_size=HIDDEN, hidden_size=1024, num_layers=1, batch_first=True,
                                              bias=False, dtype=dtype)
@@ -243,5 +246,46 @@ def install():
     DFlashProposer.set_inputs_first_pass = set_inputs
     DFlashProposer._sample_draft_tokens = sample
     DFlashProposer.load_model = load_model
+    install_confidence_scheduling()
     _INSTALLED = True
     return bindings
+
+
+def install_confidence_scheduling():
+    """Optional DSpark confidence-scheduled verification (Phase-2 ablation).
+
+    With VCH2_DSPARK_CONF_THRESHOLD=t, each request verifies only the leading
+    draft positions whose cumulative predicted acceptance prod_{j<=k} c_j stays
+    >= t (at least one position).  The trimmed lists reach the scheduler as
+    variable-length spec tokens, so the target verifies fewer tokens; this needs
+    synchronous scheduling (async_scheduling=False), which the ablation uses for
+    both its ON and OFF arms.
+    """
+    import os
+    value = os.environ.get("VCH2_DSPARK_CONF_THRESHOLD")
+    if value is None:
+        return
+    threshold = float(value)
+    from vllm.v1.outputs import DraftTokenIds
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    original = GPUModelRunner.take_draft_token_ids
+
+    def take(self):
+        result = original(self)
+        drafter = getattr(self, "drafter", None)
+        model = getattr(drafter, "model", None)
+        confidence = getattr(model, "last_confidence", None)
+        if result is None or confidence is None:
+            return result
+        keep = (torch.cumprod(confidence, dim=1) >= threshold).int().cumprod(dim=1).sum(dim=1)
+        keep = keep.clamp(min=1).tolist()
+        model.last_confidence = None
+        drafts = [list(tokens[:n]) for tokens, n in zip(result.draft_token_ids, keep)]
+        stats = getattr(self, "_vch2_conf_stats", None) or {"kept": 0, "proposed": 0, "rounds": 0}
+        stats["kept"] += sum(len(d) for d in drafts)
+        stats["proposed"] += sum(len(t) for t in result.draft_token_ids)
+        stats["rounds"] += len(drafts)
+        self._vch2_conf_stats = stats
+        return DraftTokenIds(result.req_ids, drafts)
+
+    GPUModelRunner.take_draft_token_ids = take

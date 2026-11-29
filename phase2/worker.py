@@ -131,6 +131,8 @@ def engine_kwargs(job: dict) -> dict:
         disable_log_stats=False,
         worker_extension_cls="phase2.worker_ext.Phase2Worker",
     )
+    if "async_scheduling" in job:
+        kwargs["async_scheduling"] = bool(job["async_scheduling"])
     if job.get("profile_dir"):
         kwargs["profiler_config"] = dict(
             profiler="torch", torch_profiler_dir=job["profile_dir"],
@@ -427,6 +429,7 @@ def main(argv=None) -> int:
                 for row in cell_rows:
                     row["worker_peak_reserved_bytes"] = max(i.get("peak_reserved_bytes", 0) for i in info)
                     row["target_kv_pool_blocks"] = info[0].get("kv_pool_blocks")
+                    row["dspark_conf_stats_cumulative"] = info[0].get("dspark_conf_stats")
                     # Reaching max_new_tokens is the protocol, not a cap event.
                     row["oom_or_cap_flag"] = False
                 with open(rows_path, "a") as handle:
