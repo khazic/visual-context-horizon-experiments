@@ -76,19 +76,21 @@ def fetch(url: str, dest: Path, size: int = None, parts: int = 8, hf: bool = Tru
         index, (start, end) = index_range
         part = dest.with_name(dest.name + ".part%02d" % index)
         want = end - start + 1
-        for attempt in range(30):
+        for attempt in range(200):
             have = part.stat().st_size if part.is_file() else 0
             if have == want:
                 return part
             if have > want:
                 part.unlink()
                 have = 0
-            command = (["curl", "-sSL", "--fail", "--retry", "5", "--speed-limit", "20000",
-                        "--speed-time", "60", "-r", "%d-%d" % (start + have, end)]
+            # Restart a connection that stalls: the proxy leaves some streams
+            # crawling far below the per-connection cap.
+            command = (["curl", "-sSL", "--fail", "--retry", "5", "--speed-limit", "500000",
+                        "--speed-time", "20", "-r", "%d-%d" % (start + have, end)]
                        + headers + [url])
             with open(part, "ab") as handle:
                 subprocess.run(command, stdout=handle, check=False)
-            time.sleep(min(30, 2 * attempt))
+            time.sleep(min(10, attempt))
         raise RuntimeError("part %d of %s failed" % (index, dest))
 
     with cf.ThreadPoolExecutor(max_workers=parts) as pool:
