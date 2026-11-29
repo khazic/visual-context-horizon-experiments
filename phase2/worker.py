@@ -33,7 +33,9 @@ def stamp() -> str:
 
 def is_oom(error: BaseException) -> bool:
     text = ("%s %r" % (error, error)).lower()
-    return "out of memory" in text or "outofmemory" in text or "cuda error: out of memory" in text
+    return ("out of memory" in text or "outofmemory" in text or "cuda error: out of memory" in text
+            or "no available memory" in text or "not enough memory" in text
+            or "to serve at least one request" in text)
 
 
 def is_cap(error: BaseException) -> bool:

@@ -132,7 +132,8 @@ def main(argv=None) -> int:
             code = 0
         else:
             code = run_job(run_dir, job, log_dir)
-        oom = code == 3 or had_oom(run_dir, job)
+        oom = code == 3 or had_oom(run_dir, job) or (
+            state is not None and state["ok"] is not None and code in (2, 4))
         results.append({"job_id": job["job_id"], "rc": code, "oom": oom, "finished": stamp()})
         if state is not None:
             bs = int(job["max_num_seqs"])

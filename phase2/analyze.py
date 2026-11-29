@@ -216,18 +216,22 @@ def p95(values):
 
 def bs1_summary(rows):
     out = []
+    ar_key = ("target", "dataset_regime", "prompt_mode", "budget", "frames", "batch_size")
+    ar_by_base = defaultdict(dict)
     groups = defaultdict(lambda: defaultdict(list))
     for r in rows:
         groups[tuple(r.get(k) for k in KEY)][r["method"]].append(r)
+        if r.get("method") == "ar" and r.get("status") == "complete":
+            ar_by_base[tuple(r.get(k) for k in ar_key)][(r["sample_id"], r["repeat"])] = r
     for key, methods in sorted(groups.items(), key=lambda kv: str(kv[0])):
-        ar = {(r["sample_id"], r["repeat"]): r for r in methods.get("ar", []) if r.get("status") == "complete"}
+        base = dict(zip(KEY, key))
+        ar = ar_by_base.get(tuple(base[k] for k in ar_key), {})
         for method, values in sorted(methods.items()):
             if method == "ar":
                 continue
             good = [r for r in values if r.get("status") == "complete"]
             bad = [r for r in values if r.get("status") != "complete"]
             pairs = [(ar[(r["sample_id"], r["repeat"])], r) for r in good if (r["sample_id"], r["repeat"]) in ar]
-            base = dict(zip(KEY, key))
             first = good[0] if good else (values[0] if values else {})
             for domain, field in (("request", "e2e_ms"), ("decode", "decode_ms")):
                 usable = [(a, s) for a, s in pairs if a.get(field) is not None and s.get(field) is not None]
@@ -290,17 +294,30 @@ def bs_summary(rows):
         reps = defaultdict(list)
         for r in good:
             reps[r["repeat"]].append(r)
-        thr = [sum(x["output_tokens"] for x in rs) / (rs[0]["batch_wall_ms"] / 1000.0) for rs in reps.values()]
-        summaries = [rs[0].get("batch_summary") or {} for rs in reps.values()]
-        rounds = sum(s.get("draft_rounds") or 0 for s in summaries)
-        accepted = sum(s.get("accepted_draft_tokens") or 0 for s in summaries)
+        batched = bool(good and good[0].get("batch_summary"))
+        if batched:
+            thr = [sum(x["output_tokens"] for x in rs) / (rs[0]["batch_wall_ms"] / 1000.0) for rs in reps.values()]
+            summaries = [rs[0].get("batch_summary") or {} for rs in reps.values()]
+            rounds = sum(s.get("draft_rounds") or 0 for s in summaries)
+            accepted = sum(s.get("accepted_draft_tokens") or 0 for s in summaries)
+            preempt = max((s.get("kv_preemption_count") or 0) for s in summaries) if summaries else None
+            kv_max = max((s.get("max_scheduler_kv_usage_fraction") or 0) for s in summaries) if summaries else None
+        else:
+            thr = [sum(x["output_tokens"] for x in rs) / (sum(x["batch_wall_ms"] for x in rs) / 1000.0)
+                   for rs in reps.values() if sum(x["batch_wall_ms"] for x in rs) > 0]
+            rounds = sum(x.get("draft_rounds") or 0 for x in good)
+            accepted = sum(x.get("accepted_draft_tokens") or 0 for x in good)
+            preempt = max((sum(x.get("kv_preemption_count") or 0 for x in rs) for rs in reps.values()), default=None)
+            kv_vals = [x.get("max_scheduler_kv_usage_fraction") for x in good
+                       if x.get("max_scheduler_kv_usage_fraction") is not None]
+            kv_max = max(kv_vals) if kv_vals else None
         agg[key] = {
             "first": good[0] if good else (values[0] if values else {}), "bad": bad, "n": len(good),
             "throughput": mean(thr), "p95": p95([r.get("e2e_ms") for r in good]),
             "tpot": mean([r.get("tpot_ms") for r in good]),
             "tau": (1 + accepted / rounds) if rounds else None,
-            "preempt": max((s.get("kv_preemption_count") or 0) for s in summaries) if summaries else None,
-            "kv_max": max((s.get("max_scheduler_kv_usage_fraction") or 0) for s in summaries) if summaries else None,
+            "preempt": preempt,
+            "kv_max": kv_max,
             "peak": max((r.get("worker_peak_reserved_bytes") or 0) for r in good) if good else None,
             "blocks": good[0].get("target_kv_pool_blocks") if good else None,
             "vis": mean([r["visual_tokens"] for r in good]),
@@ -432,6 +449,56 @@ def diagnostic_stages(diag_rows):
     return out
 
 
+def conf_ablation_summary(rows):
+    """Stage-3 DSpark confidence-scheduled verification ablation (async_scheduling=False)."""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["target"], r["method"], r.get("dspark_conf_threshold"), r["dataset_regime"], r["prompt_mode"],
+                r["budget"], r["frames"], r["batch_size"])].append(r)
+    agg = {}
+    for key, values in groups.items():
+        good = [r for r in values if r.get("status") == "complete"]
+        reps = defaultdict(list)
+        for r in good:
+            reps[r["repeat"]].append(r)
+        batched = bool(good and good[0].get("batch_summary"))
+        if batched:
+            thr = [sum(x["output_tokens"] for x in rs) / (rs[0]["batch_wall_ms"] / 1000.0) for rs in reps.values()]
+            summaries = [rs[0].get("batch_summary") or {} for rs in reps.values()]
+            rounds = sum(s.get("draft_rounds") or 0 for s in summaries)
+            accepted = sum(s.get("accepted_draft_tokens") or 0 for s in summaries)
+        else:
+            thr = [sum(x["output_tokens"] for x in rs) / (sum(x["batch_wall_ms"] for x in rs) / 1000.0)
+                   for rs in reps.values() if sum(x["batch_wall_ms"] for x in rs) > 0]
+            rounds = sum(x.get("draft_rounds") or 0 for x in good)
+            accepted = sum(x.get("accepted_draft_tokens") or 0 for x in good)
+        stats = good[-1].get("dspark_conf_stats_cumulative") if good else None
+        kept_frac = (stats["kept"] / stats["proposed"]) if stats and stats.get("proposed") else None
+        agg[key] = {
+            "n": len(good), "throughput": mean(thr), "e2e_ms": mean([r.get("e2e_ms") for r in good]),
+            "tpot_ms": mean([r.get("tpot_ms") for r in good]),
+            "tau_plus_1": (1 + accepted / rounds) if rounds else None,
+            "kept_draft_fraction": kept_frac,
+            "mean_kept_tokens": (stats["kept"] / stats["rounds"]) if stats and stats.get("rounds") else None,
+        }
+    out = []
+    for key, val in sorted(agg.items(), key=lambda kv: str(kv[0])):
+        target, method, thresh, regime, mode, budget, frames, bs = key
+        ar = agg.get((target, "ar", None, regime, mode, budget, frames, bs))
+        row = {
+            "target": target, "method": method,
+            "dspark_conf_threshold": "off" if thresh is None else thresh,
+            "dataset_regime": regime, "prompt_mode": mode, "budget": budget, "frames": frames, "batch_size": bs,
+            "n": val["n"], "throughput_total_tok_s": val["throughput"], "e2e_ms": val["e2e_ms"],
+            "tpot_ms": val["tpot_ms"], "tau_plus_1": val["tau_plus_1"],
+            "kept_draft_fraction": val["kept_draft_fraction"], "mean_kept_tokens": val["mean_kept_tokens"],
+            "ar_throughput_tok_s": ar["throughput"] if ar else None,
+            "speedup_vs_sync_ar": (val["throughput"] / ar["throughput"]) if ar and ar["throughput"] and val["throughput"] else None,
+        }
+        out.append(row)
+    return out
+
+
 def tables() -> dict:
     runs = settings.runs_root()
     manifest = json.loads((runs / "manifest.json").read_text())
@@ -445,7 +512,9 @@ def tables() -> dict:
     diag = [r for name, rows in stage_rows.items() if name.startswith("stage3") for r in rows
             if r.get("stage_timers_ms")]
     sweep = [r for name, rows in stage_rows.items() if name.startswith("stage3") for r in rows
-             if str(r.get("job_id", "")).find("_bsweep") >= 0]
+             if any(tok in str(r.get("job_id", "")) for tok in ("_bsweep", "_ar_hv", "_ar_hbs"))]
+    conf = [r for name, rows in stage_rows.items() if name.startswith("stage3") for r in rows
+            if "_conf_" in str(r.get("job_id", ""))]
     results = settings.results_root()
     columns = PHASE1_COLUMNS + NEW_COLUMNS + EXTRA_COLUMNS
     summary = bs1_summary(bs1) + bs_summary(bs)
@@ -460,8 +529,11 @@ def tables() -> dict:
         rows = bs1_summary([r for r in sweep if int(r.get("batch_size") or 1) == 1]) + \
             bs_summary([r for r in sweep if int(r.get("batch_size") or 1) > 1])
         write_csv(results / "block_sweep.csv", rows, ["target"] + columns)
+    conf_rows = conf_ablation_summary(conf) if conf else []
+    if conf_rows:
+        write_csv(results / "dspark_conf_ablation.csv", conf_rows, list(conf_rows[0]))
     return {"summary_rows": len(summary), "decomposition_rows": len(dec), "diagnostic_rows": len(stages),
-            "block_sweep_rows": len(sweep)}
+            "block_sweep_rows": len(sweep), "conf_ablation_rows": len(conf_rows)}
 
 
 def main(argv=None) -> int:
