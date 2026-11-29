@@ -9,6 +9,7 @@ midpoint between the last good and the failing batch size is inserted.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -110,8 +111,67 @@ def run_job(run_dir: Path, job: dict, log_dir: Path) -> int:
     return code
 
 
+def lane_has_pending(run_dir: Path, lane_id: str) -> bool:
+    spec = json.loads((run_dir / "lanes" / ("%s.json" % lane_id)).read_text())
+    return any(not (job_status(run_dir, j) == "done" and not had_oom(run_dir, j)) for j in spec["jobs"])
+
+
+def pending_lanes(run_dir: Path) -> list:
+    plan = json.loads((run_dir / "plan.json").read_text())
+    return [lid for lid in plan.get("lanes", []) if lane_has_pending(run_dir, lid)]
+
+
+def wait_gpus_free(gpu_strs: list, timeout: float = 30.0) -> None:
+    """Wait briefly for worker teardown to release GPU memory before parking."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits",
+                 "-i", ",".join(gpu_strs)], text=True)
+            if all(int(x.strip()) < 2000 for x in out.splitlines() if x.strip()):
+                return
+        except Exception:
+            return
+        time.sleep(1.5)
+
+
+def release_lane_gpus(gpus: list) -> None:
+    """Remove finished lane GPUs from no_floor_gpus and park them immediately."""
+    gpu_strs = [str(g) for g in gpus]
+    if not gpu_strs:
+        return
+    wait_gpus_free(gpu_strs)
+    nofloor = os.environ.get("P2_NOFLOOR_FILE", "")
+    park = os.environ.get("P2_PARK_GPUS", "")
+    lock_path = (nofloor + ".lock") if nofloor else ""
+    lock_handle = None
+    try:
+        if lock_path:
+            Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+            lock_handle = open(lock_path, "w")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        if nofloor and Path(nofloor).is_file():
+            keep = [line for line in Path(nofloor).read_text().splitlines()
+                    if line.strip() and line.strip() not in gpu_strs]
+            if keep:
+                Path(nofloor).write_text("\n".join(keep) + "\n")
+            else:
+                Path(nofloor).unlink(missing_ok=True)
+        if park and Path(park).is_file():
+            subprocess.run(["bash", park, " ".join(gpu_strs)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
+    finally:
+        if lock_handle is not None:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            lock_handle.close()
+
+
 def main(argv=None) -> int:
     args = argv or sys.argv[1:]
+    if args and args[0] == "--pending":
+        print(" ".join(pending_lanes(Path(args[1]))))
+        return 0
     run_dir, lane_id = Path(args[0]), args[1]
     spec = json.loads((run_dir / "lanes" / ("%s.json" % lane_id)).read_text())
     log_dir = run_dir / "logs"
@@ -120,43 +180,46 @@ def main(argv=None) -> int:
     groups = {}
     results = []
     index = 0
-    while index < len(jobs):
-        job = jobs[index]
-        index += 1
-        group = job.get("bs_group")
-        state = groups.setdefault(group, {"ok": None, "oom": None, "bisected": False}) if group else None
-        if state and state["oom"] is not None and int(job["max_num_seqs"]) >= state["oom"] and not job.get("bisect"):
-            results.append({"job_id": job["job_id"], "status": "skipped_after_oom"})
-            continue
-        if job_status(run_dir, job) == "done" and not had_oom(run_dir, job):
-            code = 0
-        else:
-            code = run_job(run_dir, job, log_dir)
-        oom = code == 3 or had_oom(run_dir, job) or (
-            state is not None and state["ok"] is not None and code in (2, 4))
-        results.append({"job_id": job["job_id"], "rc": code, "oom": oom, "finished": stamp()})
-        if state is not None:
-            bs = int(job["max_num_seqs"])
-            if oom:
-                state["oom"] = bs if state["oom"] is None else min(state["oom"], bs)
-                if not state["bisected"] and state["ok"] and bs - state["ok"] > 8:
-                    mid = (state["ok"] + bs) // 2
-                    mid -= mid % 8
-                    if state["ok"] < mid < bs:
-                        extra = json.loads(json.dumps(job))
-                        extra["job_id"] = job["job_id"].rsplit("_bs", 1)[0] + "_bs%d" % mid
-                        extra["max_num_seqs"] = mid
-                        extra["bisect"] = True
-                        for cell in extra["cells"]:
-                            cell["batch_size"] = mid
-                            cell["n"] = max(settings.STAGE2["min_requests"], 2 * mid)
-                            cell["cell_id"] = cell["cell_id"].rsplit("_bs", 1)[0] + "_bs%d" % mid
-                        jobs.insert(index, extra)
-                        state["bisected"] = True
+    try:
+        while index < len(jobs):
+            job = jobs[index]
+            index += 1
+            group = job.get("bs_group")
+            state = groups.setdefault(group, {"ok": None, "oom": None, "bisected": False}) if group else None
+            if state and state["oom"] is not None and int(job["max_num_seqs"]) >= state["oom"] and not job.get("bisect"):
+                results.append({"job_id": job["job_id"], "status": "skipped_after_oom"})
+                continue
+            if job_status(run_dir, job) == "done" and not had_oom(run_dir, job):
+                code = 0
             else:
-                state["ok"] = max(state["ok"] or 0, bs)
-        (run_dir / "lanes" / ("%s.result.json" % lane_id)).write_text(
-            json.dumps({"lane": lane_id, "results": results, "updated": stamp()}, indent=1))
+                code = run_job(run_dir, job, log_dir)
+            oom = code == 3 or had_oom(run_dir, job) or (
+                state is not None and state["ok"] is not None and code in (2, 4))
+            results.append({"job_id": job["job_id"], "rc": code, "oom": oom, "finished": stamp()})
+            if state is not None:
+                bs = int(job["max_num_seqs"])
+                if oom:
+                    state["oom"] = bs if state["oom"] is None else min(state["oom"], bs)
+                    if not state["bisected"] and state["ok"] and bs - state["ok"] > 8:
+                        mid = (state["ok"] + bs) // 2
+                        mid -= mid % 8
+                        if state["ok"] < mid < bs:
+                            extra = json.loads(json.dumps(job))
+                            extra["job_id"] = job["job_id"].rsplit("_bs", 1)[0] + "_bs%d" % mid
+                            extra["max_num_seqs"] = mid
+                            extra["bisect"] = True
+                            for cell in extra["cells"]:
+                                cell["batch_size"] = mid
+                                cell["n"] = max(settings.STAGE2["min_requests"], 2 * mid)
+                                cell["cell_id"] = cell["cell_id"].rsplit("_bs", 1)[0] + "_bs%d" % mid
+                            jobs.insert(index, extra)
+                            state["bisected"] = True
+                else:
+                    state["ok"] = max(state["ok"] or 0, bs)
+            (run_dir / "lanes" / ("%s.result.json" % lane_id)).write_text(
+                json.dumps({"lane": lane_id, "results": results, "updated": stamp()}, indent=1))
+    finally:
+        release_lane_gpus(spec.get("gpus") or [])
     print("LANE_DONE %s %s" % (lane_id, stamp()), flush=True)
     return 0
 

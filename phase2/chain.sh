@@ -12,6 +12,8 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 FREE=${P2_FREE_GPUS:-/llm-align/liuchonghan/runs/ovb_paper/code/paper/free_gpus.sh}
 PARK=${P2_PARK_GPUS:-/llm-align/liuchonghan/runs/ovb_paper/code/paper/park_gpus.sh}
 NOFLOOR=/dev/shm/liuchonghan_zhanka/no_floor_gpus
+export P2_PARK_GPUS="$PARK"
+export P2_NOFLOOR_FILE="$NOFLOOR"
 LOG=$P2_ROOT/logs/chain.log
 say() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
@@ -27,11 +29,17 @@ export PYTHONPATH=$REPO
 for stage in ${STAGES:?set STAGES}; do
   RUN=$P2_RUNS/$stage
   mkdir -p "$RUN"
-  lanes=$($PY -m phase2.plan "$stage" "$RUN") || { say "plan $stage failed"; exit 2; }
-  gpus=$($PY -c "import json,sys,glob; print(' '.join(sorted({str(g) for f in glob.glob('$RUN/lanes/*.json') if not f.endswith('.result.json') for g in json.load(open(f))['gpus']})))")
-  say "stage $stage lanes=[$lanes] gpus=[$gpus]"
+  all_lanes=$($PY -m phase2.plan "$stage" "$RUN") || { say "plan $stage failed"; exit 2; }
+  lanes=$($PY -m phase2.lane --pending "$RUN") || { say "pending check $stage failed"; exit 2; }
+  if [ -z "$lanes" ]; then
+    say "stage $stage already complete (all_lanes=[$all_lanes]), skipping"
+    continue
+  fi
+  gpus=$($PY -c "import json,sys; r,ls=sys.argv[1],sys.argv[2].split(); print(' '.join(sorted({str(g) for l in ls for g in json.load(open(f'{r}/lanes/{l}.json'))['gpus']})))" "$RUN" "$lanes")
+  say "stage $stage active_lanes=[$lanes] gpus=[$gpus]"
   mkdir -p "$(dirname "$NOFLOOR")"
   for g in $gpus; do grep -qx "$g" "$NOFLOOR" 2>/dev/null || echo "$g" >> "$NOFLOOR"; done
+  sleep 3
   bash "$FREE" "$gpus" >> "$LOG" 2>&1 || say "warning: free_gpus reported busy cards"
   pids=""
   for lane in $lanes; do
