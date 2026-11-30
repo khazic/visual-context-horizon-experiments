@@ -239,9 +239,21 @@ def profile_jobs(stage, target, gpus, high_v, run_dir_hint="profile"):
     t, m, b, f = high_v
     c = cell(t, m, b, f, n=2, repeats=1, suffix=".prof")
     for method in settings.METHODS:
-        jid_tag = "_profile"
-        j = job(stage, target, method, gpus, [c], tag=jid_tag)
+        j = job(stage, target, method, gpus, [c], tag="_profile_hv")
         j["profile_dir"] = "__RUN__/profile/%s" % j["job_id"]
+        j["profile_active"] = 5
+        jobs.append(j)
+    return jobs
+
+
+def profile_bs_jobs(stage, target, gpus, high_bs):
+    jobs = []
+    t, m, b, f, bs = high_bs
+    c = cell(t, m, b, f, n=bs, repeats=1, batch_size=bs, warmup="batch", suffix=".prof_bs")
+    for method in settings.METHODS:
+        j = job(stage, target, method, gpus, [c], tag="_profile_hbs", max_num_seqs=bs)
+        j["profile_dir"] = "__RUN__/profile/%s" % j["job_id"]
+        j["profile_delay"] = 48
         j["profile_active"] = 5
         jobs.append(j)
     return jobs
@@ -263,7 +275,7 @@ def stage3a():
         "g2": {"gpus": [2], "jobs": sweep_jobs(s, A, "dflash2", "2", [2, 4], hv, hbs)},
         "g3": {"gpus": [3], "jobs": sweep_jobs(s, A, "dflash2", "3", [8, 16], hv, hbs)},
         "g4": {"gpus": [4], "jobs": ar + diag_jobs(s, A, "4", ["ar"])},
-        "g5": {"gpus": [5], "jobs": diag_jobs(s, A, "5", ["dflash", "dflash2"])},
+        "g5": {"gpus": [5], "jobs": diag_jobs(s, A, "5", ["dflash", "dflash2"]) + profile_bs_jobs(s, A, "5", hbs)},
         "g6": {"gpus": [6], "jobs": diag_jobs(s, A, "6", ["dspark"]) + profile_jobs(s, A, "6", hv)},
         "g7": {"gpus": [7], "jobs": ablation_jobs(s, A, "7", hv, hbs)},
     }
@@ -278,7 +290,7 @@ def stage3b():
     return {
         "g01": {"gpus": [0, 1], "jobs": sweep_jobs(s, B, "dflash", "0,1", [2, 4, 8, 16], hv, hbs)},
         "g23": {"gpus": [2, 3], "jobs": sweep_jobs(s, B, "dflash2", "2,3", [2, 4, 8, 16], hv, hbs)},
-        "g45": {"gpus": [4, 5], "jobs": ar + diag_jobs(s, B, "4,5", list(settings.METHODS))},
+        "g45": {"gpus": [4, 5], "jobs": ar + diag_jobs(s, B, "4,5", list(settings.METHODS)) + profile_bs_jobs(s, B, "4,5", hbs)},
         "g67": {"gpus": [6, 7], "jobs": ablation_jobs(s, B, "6,7", hv, hbs) + profile_jobs(s, B, "6,7", hv)},
     }
 

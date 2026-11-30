@@ -280,6 +280,8 @@ def install_confidence_scheduling():
         keep = (torch.cumprod(confidence, dim=1) >= threshold).int().cumprod(dim=1).sum(dim=1)
         keep = keep.clamp(min=1).tolist()
         model.last_confidence = None
+        if len(result.draft_token_ids) != len(keep):
+            return result
         drafts = [list(tokens[:n]) for tokens, n in zip(result.draft_token_ids, keep)]
         stats = getattr(self, "_vch2_conf_stats", None) or {"kept": 0, "proposed": 0, "rounds": 0}
         stats["kept"] += sum(len(d) for d in drafts)
