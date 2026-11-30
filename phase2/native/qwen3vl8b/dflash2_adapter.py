@@ -65,11 +65,12 @@ def grouped_dynamic_conv(hidden_states, delta_kernel, base_kernel, *, block_size
         if tap == 0:
             shifted = flat_hidden
         else:
-            padding = flat_hidden.new_zeros(tap, num_groups, group_size)
-            shifted = torch.cat([padding, flat_hidden[:-tap]], dim=0)
+            # torch.roll avoids a size-1 slice when flat_hidden.shape[0] == 2 (B=2, BS=1),
+            # which otherwise triggers Dynamo 0/1 specialization against dynamic batch dim b.
+            shifted = torch.roll(flat_hidden, shifts=tap, dims=0)
         coefficient = base_kernel[tap].to(flat_hidden.dtype).view(1, num_groups, group_size) + flat_delta[:, tap, :, None]
         valid = positions.ge(tap).view(-1, 1, 1)
-        output = output + shifted * coefficient * valid
+        output = output + torch.where(valid, shifted * coefficient, flat_hidden.new_zeros(()))
     return output.reshape(original_shape)
 
 
